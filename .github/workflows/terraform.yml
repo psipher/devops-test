@@ -1,0 +1,102 @@
+name: Deploy Infrastructure
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'terraform_files/**'
+      - '.github/workflows/terraform.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'terraform_files/**'
+  workflow_dispatch:
+    inputs:
+      destroy:
+        description: 'Type DESTROY to destroy infrastructure'
+        required: false
+
+env:
+  TF_IN_AUTOMATION: true
+  WORKING_DIR: terraform_files/env/prod
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.WORKING_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Init and validate
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend-config=../../backend.hcl
+          terraform validate
+
+      - name: Plan changes
+        run: terraform plan -no-color -var="github_actions_role_arn=${{ secrets.AWS_ROLE_TO_ASSUME }}" -var='admin_user_arns=["arn:aws:iam::216728954330:user/terraform-admin"]'
+
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: plan
+    if: (github.event_name == 'push') || (github.event_name == 'workflow_dispatch' && inputs.destroy != 'DESTROY')
+    environment: prod
+    defaults:
+      run:
+        working-directory: ${{ env.WORKING_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Apply changes
+        run: |
+          terraform init -backend-config=../../backend.hcl
+          terraform apply -auto-approve -var="github_actions_role_arn=${{ secrets.AWS_ROLE_TO_ASSUME }}" -var='admin_user_arns=["arn:aws:iam::216728954330:user/terraform-admin"]'
+
+  destroy:
+    name: Destroy Infrastructure
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.destroy == 'DESTROY'
+    environment: prod-destroy
+    defaults:
+      run:
+        working-directory: ${{ env.WORKING_DIR }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Destroy
+        run: |
+          terraform init -backend-config=../../backend.hcl
+          terraform destroy -auto-approve -var="github_actions_role_arn=${{ secrets.AWS_ROLE_TO_ASSUME }}"
+

@@ -1,0 +1,229 @@
+name: Deploy App
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'app/**'
+      - 'k8s/**'
+      - '.github/workflows/app.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'app/**'
+      - 'k8s/**'
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ECR_REPO_NAME: devops-assesment/app
+  IMAGE_TAG: ${{ github.sha }}
+  K8S_NAMESPACE: app
+  DEPLOYMENT_NAME: web
+
+jobs:
+  build:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./app
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:${{ env.IMAGE_TAG }}
+            ${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:latest
+
+  deploy-canary:
+    name: Deploy Canary
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    environment: 
+      name: canary
+      url: ${{ steps.get-url.outputs.url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Connect to cluster
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ secrets.AWS_REGION }}
+
+      - name: Setup CoreDNS for Fargate
+        run: |
+          echo "Ensuring CoreDNS is running on Fargate..."
+          kubectl rollout restart deployment coredns -n kube-system || true
+          kubectl rollout status deployment coredns -n kube-system --timeout=3m || echo "CoreDNS already running"
+
+      - name: Setup ALB Controller
+        run: |
+          if kubectl get deployment aws-load-balancer-controller -n kube-system &>/dev/null; then
+            echo "ALB controller already installed"
+            kubectl get deployment aws-load-balancer-controller -n kube-system
+          else
+            echo "Installing ALB controller..."
+            kubectl create serviceaccount aws-load-balancer-controller -n kube-system || true
+            kubectl annotate serviceaccount aws-load-balancer-controller -n kube-system \
+              eks.amazonaws.com/role-arn=arn:aws:iam::216728954330:role/aws-load-balancer-controller-app-prod --overwrite
+            
+            helm repo add eks https://aws.github.io/eks-charts
+            helm repo update
+            
+            VPC_ID=$(aws eks describe-cluster --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ secrets.AWS_REGION }} --query 'cluster.resourcesVpcConfig.vpcId' --output text)
+            
+            helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
+              -n kube-system \
+              --set clusterName=${{ secrets.EKS_CLUSTER_NAME }} \
+              --set serviceAccount.create=false \
+              --set serviceAccount.name=aws-load-balancer-controller \
+              --set region=${{ secrets.AWS_REGION }} \
+              --set vpcId=$VPC_ID \
+              --wait --timeout=5m
+            
+            echo "ALB controller installed successfully"
+          fi
+          
+          echo "Ensuring webhook service is ready"
+          kubectl get pods -n kube-system -l app.kubernetes.io/name=aws-load-balancer-controller
+          
+          echo "Waiting for ALB controller pods to be Ready"
+          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=aws-load-balancer-controller -n kube-system --timeout=8m
+          
+          echo "Waiting for webhook endpoints"
+          sleep 15
+          kubectl get endpoints aws-load-balancer-webhook-service -n kube-system
+          echo "Webhook service ready"
+
+      - name: Deploy infrastructure
+        run: |
+          kubectl apply -f k8s/namespace.yaml
+          kubectl apply -f k8s/service.yaml
+          kubectl apply -f k8s/ingress.yaml
+          kubectl apply -f k8s/deployment-stable.yaml || true
+          kubectl apply -f k8s/deployment-canary.yaml
+
+      - name: Deploy canary version
+        env:
+          NEW_VERSION: v1.0.${{ github.run_number }}
+        run: |
+          kubectl set image deployment/web-canary web=${{ steps.ecr.outputs.registry }}/${{ env.ECR_REPO_NAME }}:${{ env.IMAGE_TAG }} -n ${{ env.K8S_NAMESPACE }}
+          kubectl set env deployment/web-canary APP_VERSION=$NEW_VERSION -n ${{ env.K8S_NAMESPACE }}
+          kubectl scale deployment/web-canary -n ${{ env.K8S_NAMESPACE }} --replicas=1
+
+      - name: Wait for canary rollout
+        run: kubectl rollout status deployment/web-canary -n ${{ env.K8S_NAMESPACE }} --timeout=5m
+
+      - name: Canary health check
+        run: |
+          echo "Waiting for canary pods to be healthy"
+          sleep 30
+          
+          CANARY_PODS=$(kubectl get pods -n ${{ env.K8S_NAMESPACE }} -l version=canary -o jsonpath='{.items[*].metadata.name}')
+          echo "Canary pods: $CANARY_PODS"
+          
+          for pod in $CANARY_PODS; do
+            echo "Checking pod: $pod"
+            kubectl exec -n ${{ env.K8S_NAMESPACE }} $pod -- wget -q -O- http://localhost:8000/healthz || exit 1
+            kubectl exec -n ${{ env.K8S_NAMESPACE }} $pod -- wget -q -O- http://localhost:8000/version || exit 1
+          done
+          
+          echo "All canary pods are healthy!"
+
+      - name: Get ALB URL
+        id: get-url
+        run: |
+          URL=$(kubectl get ingress web-canary -n ${{ env.K8S_NAMESPACE }} -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' || echo "pending")
+          echo "url=http://$URL" >> $GITHUB_OUTPUT
+          echo "ALB URL: http://$URL"
+
+      - name: Show canary status
+        run: |
+          echo "=========================================="
+          echo "Canary Deployment Complete"
+          echo "=========================================="
+          echo "Version: v1.0.${{ github.run_number }}"
+          echo "Traffic Split: ~10% canary, ~90% stable"
+          echo ""
+          echo "Canary Pods:"
+          kubectl get pods -n ${{ env.K8S_NAMESPACE }} -l version=canary
+          echo ""
+          echo "Stable Pods:"
+          kubectl get pods -n ${{ env.K8S_NAMESPACE }} -l version=stable
+          echo ""
+          echo "Monitor canary: kubectl logs -n ${{ env.K8S_NAMESPACE }} -l version=canary -f"
+
+  promote-canary:
+    name: Promote Canary to Production
+    runs-on: ubuntu-latest
+    needs: deploy-canary
+    if: github.event_name != 'pull_request'
+    environment: 
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Connect to cluster
+        run: aws eks update-kubeconfig --name ${{ secrets.EKS_CLUSTER_NAME }} --region ${{ secrets.AWS_REGION }}
+
+      - name: Promote canary to stable
+        env:
+          NEW_VERSION: v1.0.${{ github.run_number }}
+        run: |
+          echo "Promoting canary to stable"
+          
+          CANARY_IMAGE=$(kubectl get deployment web-canary -n ${{ env.K8S_NAMESPACE }} -o jsonpath='{.spec.template.spec.containers[0].image}')
+          
+          kubectl set image deployment/web-stable web=$CANARY_IMAGE -n ${{ env.K8S_NAMESPACE }}
+          kubectl set env deployment/web-stable APP_VERSION=$NEW_VERSION -n ${{ env.K8S_NAMESPACE }}
+          
+          kubectl rollout status deployment/web-stable -n ${{ env.K8S_NAMESPACE }} --timeout=5m
+          
+          kubectl scale deployment/web-canary -n ${{ env.K8S_NAMESPACE }} --replicas=0
+          
+          echo "Canary promoted to stable successfully!"
+
+      - name: Show final status
+        run: |
+          echo "=========================================="
+          echo "Production Deployment Complete"
+          echo "=========================================="
+          echo "Version: v1.0.${{ github.run_number }}"
+          echo "All traffic now on stable deployment"
+          echo ""
+          kubectl get pods -n ${{ env.K8S_NAMESPACE }}
+          kubectl get ingress -n ${{ env.K8S_NAMESPACE }}
